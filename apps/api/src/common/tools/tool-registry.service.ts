@@ -47,9 +47,10 @@ export class ToolRegistryService {
     name: string,
     args: Record<string, any>,
     userId: string,
+    llmService?: any,
   ): Promise<string> {
     // Check user-scoped tools first (e.g., KnowledgeGraphTool which needs userId)
-    const sessionTools = this.buildSessionTools(userId);
+    const sessionTools = this.buildSessionTools(userId, llmService);
     const tool = sessionTools.get(name) ?? this.globalTools.get(name);
 
     if (!tool) {
@@ -94,11 +95,11 @@ export class ToolRegistryService {
    * Builds the set of user-scoped tools that require runtime context (userId, prisma).
    * These are constructed fresh per call — they are lightweight value objects.
    */
-  private buildSessionTools(userId: string): Map<string, AgentTool> {
+  private buildSessionTools(userId: string, llmService?: any): Map<string, AgentTool> {
     const sessionTools = new Map<string, AgentTool>();
     sessionTools.set(
       'knowledge_graph_search',
-      new KnowledgeGraphTool(this.prisma, userId),
+      new KnowledgeGraphTool(this.prisma, userId, llmService),
     );
     return sessionTools;
   }

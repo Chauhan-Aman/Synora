@@ -43,9 +43,9 @@ export const ChatTab: React.FC<ChatTabProps> = ({
 {/* CHAT TAB (RAG) */}
           {/* CHAT TAB (RAG) */}
           {activeTab === 'CHAT' && (
-            <div className="w-full max-w-6xl mx-auto overflow-hidden flex h-full gap-4 mt-8">
+            <div className="w-full h-full min-h-0 overflow-hidden flex gap-5 px-1 pt-2 pb-2">
               {/* Sidebar */}
-              <div className="hidden md:flex w-64 glass-panel border-synora-accent/20 shadow-2xl flex-col h-full rounded-2xl shrink-0 p-4">
+              <div className="hidden md:flex w-64 glass-panel flex-col h-full shrink-0 p-4">
                 <div className="flex items-center justify-between mb-4 border-b border-synora-border pb-3 shrink-0">
                   <h3 className="font-bold text-white flex items-center gap-2 text-sm">
                     <MessageSquare className="w-4 h-4 text-synora-accent" /> Chat History
@@ -127,7 +127,7 @@ export const ChatTab: React.FC<ChatTabProps> = ({
               </div>
 
               {/* Chat Area */}
-              <div className="flex-1 glass-panel overflow-hidden flex flex-col h-full border-synora-accent/20 shadow-2xl rounded-2xl">
+              <div className="flex-1 glass-panel overflow-hidden flex flex-col h-full">
               <div className="flex-1 overflow-y-auto p-4 md:p-6 space-y-6 min-h-0 custom-scrollbar pr-2">
                 {chatHistory.map((msg, idx) => (
                   <div key={idx} className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'} animate-fade-in`}>
