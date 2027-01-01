@@ -1,15 +1,18 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { PrismaService } from '../prisma/prisma.service';
-import { ModelRouter } from '../common/model-router';
+import { LlmService } from '../common/llm.service';
+import { buildRepresentativeExcerpt } from '../common/text-chunker';
 
 @Injectable()
 export class VisualsService {
   private readonly logger = new Logger(VisualsService.name);
 
+  constructor(private readonly llmService: LlmService) {}
+
   async generateDiagram(text: string, type: string): Promise<string> {
     try {
       this.logger.log(`Generating ${type} diagram...`);
-      
+      const excerpt = buildRepresentativeExcerpt(text || '', 10000);
+
       const prompt = `You are an expert at generating Mermaid JS diagrams.
 I will give you a text. Your task is to extract the key concepts and relationships and output a valid Mermaid JS diagram of type: ${type}.
 Only output the raw Mermaid code block. Do NOT include markdown \`\`\`mermaid backticks, just the raw code.
@@ -39,37 +42,29 @@ Example for flowchart LR:
 flowchart LR
   A[Concept 1] --> B[Concept 2]
 
-Generate a ${type} diagram for the following text:
-"${text.substring(0, 3000)}"`;
+Generate a ${type} diagram for the following text (in English):
+"${excerpt}"`;
 
-      const response = await fetch(`${process.env.OLLAMA_BASE_URL || 'http://localhost:11434'}/api/generate`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          model: ModelRouter.getBestModel('REASONING'),
-          prompt: prompt,
-          stream: false,
-          options: { temperature: 0.1 }
-        })
+      const response = await this.llmService.generateText({
+        modelType: 'REASONING',
+        prompt,
+        numCtx: 8192,
+        numPredict: 1536,
+        temperature: 0.1,
+        priority: 'high',
       });
 
-      if (!response.ok) throw new Error('Failed to reach Synora');
-      const data = await response.json();
-      
-      // Clean up the output to ensure it's just raw mermaid code
-      let diagram = data.response.trim();
-      diagram = diagram.replace(/```mermaid\n?/g, '').replace(/```\n?/g, '').trim();
-      
-      // If Llama mistakenly outputs PlantUML, forcefully convert it to Mermaid syntax
+      let diagram = response.trim();
+      diagram = diagram.replace(/```mermaid\s*/gi, '').replace(/```\s*/g, '').trim();
       diagram = diagram.replace(/@startmindmap/gi, 'mindmap').replace(/@endmindmap/gi, '').trim();
-      
-      // Forcefully truncate diagram to max 20 lines to prevent extreme compression
-      const lines = diagram.split('\n');
-      if (lines.length > 20) {
-        diagram = lines.slice(0, 20).join('\n');
+
+      const lines = diagram.split(/\r?\n/).filter((l) => l.trim().length > 0);
+      if (lines.length > 35) {
+        diagram = lines.slice(0, 35).join('\n');
+      } else {
+        diagram = lines.join('\n');
       }
-      
-      // Fallback if empty
+
       if (!diagram) {
         return type === 'mindmap' ? 'mindmap\n  root((No data extracted))' : 'flowchart LR\n  A[No data extracted]';
       }
@@ -77,50 +72,45 @@ Generate a ${type} diagram for the following text:
       return diagram;
     } catch (error) {
       this.logger.error('Error generating diagram:', error);
-      return type === 'mindmap' ? 'mindmap\n  root((Error generating diagram))' : 'flowchart LR\n  A[Error] --> B[Generation Failed]';
+      return type === 'mindmap'
+        ? 'mindmap\n  root((Error generating diagram))'
+        : 'flowchart LR\n  A[Error] --> B[Generation Failed]';
     }
   }
 
   async generateCoverTheme(title: string, content: string): Promise<any> {
     try {
-      this.logger.log(`Generating procedural cover theme...`);
-      
+      this.logger.log('Generating procedural cover theme...');
+      const excerpt = buildRepresentativeExcerpt(content || '', 2000);
+
       const prompt = `You are an expert designer. Based on the following article title and content, determine a beautiful CSS gradient and visual theme.
 Title: "${title}"
-Content snippet: "${content.substring(0, 1000)}"
+Content snippet: "${excerpt}"
 
 Return ONLY a strict JSON object with no markdown formatting or other text.
 Format:
 {
   "theme": "dark" | "light",
-  "gradient": "string", // A valid CSS background gradient (e.g. "linear-gradient(135deg, #FF6B6B 0%, #556270 100%)")
-  "patternOpacity": 0.1, // Float between 0.05 and 0.3
-  "mood": "string" // A one word description like "Futuristic", "Nature", "Academic"
+  "gradient": "string",
+  "patternOpacity": 0.1,
+  "mood": "string"
 }`;
 
-      const response = await fetch(`${process.env.OLLAMA_BASE_URL || 'http://localhost:11434'}/api/generate`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          model: ModelRouter.getBestModel('REASONING'),
-          prompt: prompt,
-          stream: false,
-          format: 'json',
-          options: { temperature: 0.4 }
-        })
+      return await this.llmService.generateJson({
+        modelType: 'REASONING',
+        prompt,
+        numCtx: 6144,
+        numPredict: 512,
+        temperature: 0.4,
+        priority: 'high',
       });
-
-      if (!response.ok) throw new Error('Failed to reach Synora');
-      const data = await response.json();
-      
-      return JSON.parse(data.response.trim());
     } catch (error) {
       this.logger.error('Error generating cover theme:', error);
       return {
         theme: 'dark',
         gradient: 'linear-gradient(135deg, #1e293b 0%, #0f172a 100%)',
         patternOpacity: 0.1,
-        mood: 'Default'
+        mood: 'Default',
       };
     }
   }

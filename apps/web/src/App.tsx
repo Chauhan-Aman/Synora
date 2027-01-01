@@ -112,13 +112,130 @@ function App() {
   const [entities, setEntities] = useState<Entity[]>([]);
   const [artifacts, setArtifacts] = useState<Artifact[]>([]);
   
-  // Toast State
+  // Toast & Persistent Error State
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' | 'info' } | null>(null);
+  const toastTimerRef = useRef<any>(null);
+  const [persistentErrors, setPersistentErrors] = useState<Array<{
+    id: string;
+    title: string;
+    message: string;
+    artifactId?: string;
+    taskType?: string;
+    timestamp: number;
+  }>>(() => {
+    try {
+      const saved = localStorage.getItem('synora_persistent_errors');
+      return saved ? JSON.parse(saved) : [];
+    } catch {
+      return [];
+    }
+  });
+  const dismissedErrorIdsRef = useRef<Set<string>>((() => {
+    try {
+      const saved = localStorage.getItem('synora_dismissed_error_ids');
+      return new Set(saved ? JSON.parse(saved) : []);
+    } catch {
+      return new Set<string>();
+    }
+  })());
   const [confirmDialog, setConfirmDialog] = useState<{ isOpen: boolean; title: string; message: string; onConfirm: () => void; } | null>(null);
 
-  const showToast = (message: string, type: 'success' | 'error' | 'info' = 'info') => {
+  useEffect(() => {
+    try {
+      localStorage.setItem('synora_persistent_errors', JSON.stringify(persistentErrors));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [persistentErrors]);
+
+  const addPersistentError = (error: {
+    id?: string;
+    title: string;
+    message: string;
+    artifactId?: string;
+    taskType?: string;
+    timestamp?: number;
+  }) => {
+    const id = error.id || `err-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    if (dismissedErrorIdsRef.current.has(id)) return;
+    setPersistentErrors((prev) => {
+      if (prev.some((e) => e.id === id)) return prev;
+      return [
+        {
+          id,
+          title: error.title,
+          message: error.message,
+          artifactId: error.artifactId,
+          taskType: error.taskType,
+          timestamp: error.timestamp ?? Date.now(),
+        },
+        ...prev,
+      ];
+    });
+  };
+
+  const dismissPersistentError = (id: string) => {
+    dismissedErrorIdsRef.current.add(id);
+    try {
+      const ids = Array.from(dismissedErrorIdsRef.current).slice(-200);
+      localStorage.setItem('synora_dismissed_error_ids', JSON.stringify(ids));
+    } catch {}
+    setPersistentErrors((prev) => prev.filter((e) => e.id !== id));
+  };
+
+  const clearAllPersistentErrors = () => {
+    setPersistentErrors((prev) => {
+      for (const err of prev) dismissedErrorIdsRef.current.add(err.id);
+      try {
+        const ids = Array.from(dismissedErrorIdsRef.current).slice(-200);
+        localStorage.setItem('synora_dismissed_error_ids', JSON.stringify(ids));
+      } catch {}
+      return [];
+    });
+  };
+
+  const showToast = (message: string, type: 'success' | 'error' | 'info' = 'info', durationMs = 4000) => {
+    if (type === 'error') {
+      // Errors persist on screen (and survive refreshes) until manually dismissed
+      addPersistentError({ title: 'Synora Error', message });
+      return;
+    }
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     setToast({ message, type });
-    setTimeout(() => setToast(null), 3000);
+    toastTimerRef.current = setTimeout(() => setToast(null), durationMs);
+  };
+
+  const notifyTaskResult = (
+    title: string,
+    body: string,
+    type: 'success' | 'error' | 'info' = 'info',
+    meta: { id?: string; artifactId?: string; taskType?: string; timestamp?: number } = {},
+  ) => {
+    if (type === 'error') {
+      addPersistentError({
+        id: meta.id,
+        title,
+        message: body,
+        artifactId: meta.artifactId,
+        taskType: meta.taskType,
+        timestamp: meta.timestamp,
+      });
+    } else {
+      showToast(body, type, 6000);
+    }
+    if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
+      try {
+        new Notification(title, { body });
+      } catch {
+        // Ignore browser notification errors in restricted contexts
+      }
+    }
+  };
+
+  const requestDesktopNotifications = () => {
+    if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'default') {
+      Notification.requestPermission().catch(() => {});
+    }
   };
 
   // Title Editing State
@@ -151,8 +268,162 @@ function App() {
   const [graphData, setGraphData] = useState<{nodes: any[], links: any[]}>({ nodes: [], links: [] });
   const [isLoadingKnowledge, setIsLoadingKnowledge] = useState(false);
   const [isTranslating, setIsTranslating] = useState(false);
+  const [translationProgress, setTranslationProgress] = useState<{ current: number; total: number } | null>(null);
   const [isFormatting, setIsFormatting] = useState(false);
+  const [formatProgress, setFormatProgress] = useState<{ current: number; total: number } | null>(null);
   const [isGeneratingSummary, setIsGeneratingSummary] = useState(false);
+  const [activeTasks, setActiveTasks] = useState<any[]>([]);
+  const [clientTasks, setClientTasks] = useState<any[]>([]);
+  const [cancellingTaskIds, setCancellingTaskIds] = useState<Set<string>>(new Set());
+  const allActiveTasks = useMemo(() => [...activeTasks, ...clientTasks], [activeTasks, clientTasks]);
+  const clientTaskControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const notifiedTaskIdsRef = useRef<Set<string>>(new Set());
+  const sessionMountedAtRef = useRef<number>(Date.now());
+
+  // Tick elapsed time and smooth progress for active client-tracked AI tasks
+  useEffect(() => {
+    if (clientTasks.length === 0) return;
+    const ticker = setInterval(() => {
+      setClientTasks((prev) =>
+        prev.map((t) => {
+          const elapsedSec = Math.max(1, Math.round((Date.now() - t.startedAt) / 1000));
+          const expectedSec = Math.max(5, Math.round((t.expectedMs || 20_000) / 1000));
+          const percent = Math.min(92, Math.round(10 + 82 * (1 - Math.exp(-elapsedSec / expectedSec))));
+          return {
+            ...t,
+            percent,
+            message: `${t.baseMessage} (${elapsedSec}s elapsed)`,
+          };
+        }),
+      );
+    }, 1000);
+    return () => clearInterval(ticker);
+  }, [clientTasks.length]);
+
+  const runTrackedTask = async <T,>(
+    meta: {
+      taskType: string;
+      artifactId?: string;
+      artifactTitle: string;
+      targetTab?: Tab;
+      stage: string;
+      message: string;
+      expectedMs?: number;
+      successMessage?: string;
+      failTitle?: string;
+    },
+    work: (signal?: AbortSignal) => Promise<T>,
+  ): Promise<T | undefined> => {
+    const taskId = `client-${meta.taskType.toLowerCase()}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const controller = new AbortController();
+    clientTaskControllersRef.current.set(taskId, controller);
+    const startedAt = Date.now();
+    requestDesktopNotifications();
+    setClientTasks((prev) => [
+      ...prev,
+      {
+        jobId: taskId,
+        taskType: meta.taskType,
+        artifactId: meta.artifactId,
+        artifactTitle: meta.artifactTitle,
+        targetTab: meta.targetTab,
+        state: 'active',
+        stage: meta.stage,
+        baseMessage: meta.message,
+        message: `${meta.message} (0s elapsed)`,
+        current: 0,
+        total: 0,
+        percent: 8,
+        startedAt,
+        expectedMs: meta.expectedMs ?? 20_000,
+      },
+    ]);
+
+    try {
+      const result = await work(controller.signal);
+      setClientTasks((prev) => prev.filter((t) => t.jobId !== taskId));
+      if (controller.signal.aborted) {
+        return undefined;
+      }
+      if (meta.successMessage) {
+        notifyTaskResult('Synora AI Complete', meta.successMessage, 'success');
+      }
+      return result;
+    } catch (err: any) {
+      setClientTasks((prev) => prev.filter((t) => t.jobId !== taskId));
+      if (controller.signal.aborted || err?.name === 'AbortError') {
+        return undefined;
+      }
+      const detail = err?.message || 'Unexpected error. Ensure Ollama is running.';
+      notifyTaskResult(
+        meta.failTitle || `Synora ${meta.stage} Failed`,
+        `${meta.artifactTitle}: ${detail}`,
+        'error',
+        { artifactId: meta.artifactId, taskType: meta.taskType },
+      );
+      return undefined;
+    } finally {
+      clientTaskControllersRef.current.delete(taskId);
+    }
+  };
+
+  const handleCancelTask = async (task: any) => {
+    if (!task?.jobId) return;
+    const jobId = String(task.jobId);
+
+    // Client-tracked task (Diagram, Summary, Insights, Discover, Create, Publish)
+    if (jobId.startsWith('client-')) {
+      const controller = clientTaskControllersRef.current.get(jobId);
+      controller?.abort();
+      clientTaskControllersRef.current.delete(jobId);
+      setClientTasks((prev) => prev.filter((t) => t.jobId !== jobId));
+      if (task.taskType === 'DIAGRAM') setIsGeneratingDiagram(false);
+      if (task.taskType === 'SUMMARY') setIsGeneratingSummary(false);
+      if (task.taskType === 'INSIGHTS') setIsGeneratingInsights(false);
+      if (task.taskType === 'DISCOVER') setIsLoadingDiscover(false);
+      showToast(`Cancelled ${task.stage || task.taskType}.`, 'info');
+      return;
+    }
+
+    // Backend BullMQ job (Capture, Translate, Format, Reindex)
+    if (cancellingTaskIds.has(jobId)) return;
+    setCancellingTaskIds((prev) => new Set(prev).add(jobId));
+    setActiveTasks((prev) =>
+      prev.map((t) =>
+        String(t.jobId) === jobId
+          ? { ...t, stage: 'Cancelling', message: 'Stopping AI operation...' }
+          : t,
+      ),
+    );
+    try {
+      const res = await fetchWithAuth(
+        `${import.meta.env.VITE_API_URL || 'http://localhost:3001'}/capture/tasks/${encodeURIComponent(jobId)}/cancel`,
+        { method: 'POST' },
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.message || 'Failed to cancel task');
+
+      if (data.status === 'removed') {
+        setActiveTasks((prev) => prev.filter((t) => String(t.jobId) !== jobId));
+        if (task.taskType === 'TRANSLATE') setTranslationProgress(null);
+        if (task.taskType === 'FORMAT') setFormatProgress(null);
+        showToast(`Cancelled queued ${task.taskType.toLowerCase()} task.`, 'info');
+      } else if (data.status === 'cancelling') {
+        showToast('Stopping AI operation — it will halt shortly.', 'info');
+      } else {
+        showToast(data.message || 'Task is no longer running.', 'info');
+      }
+      await pollActiveTasks();
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to cancel AI operation', 'error');
+    } finally {
+      setCancellingTaskIds((prev) => {
+        const next = new Set(prev);
+        next.delete(jobId);
+        return next;
+      });
+    }
+  };
   
   // Chat Sessions State
   const [chatSessions, setChatSessions] = useState<any[]>([]);
@@ -313,10 +584,16 @@ function App() {
   useEffect(() => {
     if (!graphContainerRef.current) return;
     const resizeObserver = new ResizeObserver(entries => {
-      setGraphDimensions({
-        width: entries[0].contentRect.width,
-        height: entries[0].contentRect.height
-      });
+      const rect = entries[0]?.contentRect;
+      if (!rect) return;
+      const nextW = Math.floor(rect.width);
+      const nextH = Math.floor(rect.height);
+      if (nextW <= 0 || nextH <= 0) return;
+      setGraphDimensions(prev =>
+        Math.abs(prev.width - nextW) < 2 && Math.abs(prev.height - nextH) < 2
+          ? prev
+          : { width: nextW, height: nextH },
+      );
     });
     resizeObserver.observe(graphContainerRef.current);
     return () => resizeObserver.disconnect();
@@ -387,12 +664,147 @@ function App() {
     localStorage.setItem('synora_model', modelConfig);
   }, [modelConfig]);
 
+  const refreshKnowledgeSilent = async () => {
+    if (!token) return;
+    try {
+      const [artifactsRes, graphRes, topicsRes, entitiesRes] = await Promise.all([
+        fetchWithAuth(`${import.meta.env.VITE_API_URL || 'http://localhost:3001'}/knowledge/artifacts`),
+        fetchWithAuth(`${import.meta.env.VITE_API_URL || 'http://localhost:3001'}/knowledge/graph`),
+        fetchWithAuth(`${import.meta.env.VITE_API_URL || 'http://localhost:3001'}/knowledge/topics`),
+        fetchWithAuth(`${import.meta.env.VITE_API_URL || 'http://localhost:3001'}/knowledge/entities`),
+      ]);
+      if (artifactsRes.ok) {
+        const freshArtifacts = await artifactsRes.json();
+        setArtifacts(freshArtifacts);
+        setSelectedArtifact((prev: any) => {
+          if (!prev) return prev;
+          const match = freshArtifacts.find((a: any) => a.id === prev.id);
+          return match ? { ...prev, ...match } : prev;
+        });
+      }
+      if (graphRes.ok) {
+        const nextGraph = await graphRes.json();
+        setGraphData((prev: any) => {
+          const prevSig = `${(prev?.nodes || []).map((n: any) => `${n.id}:${n.degree ?? 0}`).join(',')}|${(prev?.links || []).length}`;
+          const nextSig = `${(nextGraph?.nodes || []).map((n: any) => `${n.id}:${n.degree ?? 0}`).join(',')}|${(nextGraph?.links || []).length}`;
+          return prevSig === nextSig ? prev : nextGraph;
+        });
+      }
+      if (topicsRes.ok) setTopics(await topicsRes.json());
+      if (entitiesRes.ok) setEntities(await entitiesRes.json());
+    } catch {
+      // Silent refresh should not disrupt UI
+    }
+  };
+
+  const pollActiveTasks = async () => {
+    if (!token) return;
+    try {
+      const res = await fetchWithAuth(`${import.meta.env.VITE_API_URL || 'http://localhost:3001'}/capture/tasks/active`);
+      if (!res.ok) return;
+      const data = await res.json();
+      const activeList = Array.isArray(data?.active) ? data.active : [];
+      const recentList = Array.isArray(data?.recent) ? data.recent : [];
+
+      setActiveTasks(activeList);
+
+      // Sync selected artifact modal button progress if active
+      if (selectedArtifact) {
+        const tTask = activeList.find((t: any) => t.artifactId === selectedArtifact.id && t.taskType === 'TRANSLATE');
+        const fTask = activeList.find((t: any) => t.artifactId === selectedArtifact.id && t.taskType === 'FORMAT');
+        setTranslationProgress(tTask && tTask.total > 0 ? { current: tTask.current, total: tTask.total } : null);
+        setFormatProgress(fTask && fTask.total > 0 ? { current: fTask.current, total: fTask.total } : null);
+      }
+
+      let shouldRefreshKnowledge = false;
+      for (const task of recentList) {
+        if (task.state === 'cancelled') {
+          const cancelId = `job-cancel-${task.jobId}`;
+          if (notifiedTaskIdsRef.current.has(cancelId)) continue;
+          notifiedTaskIdsRef.current.add(cancelId);
+          shouldRefreshKnowledge = true;
+          if ((task.finishedOn ?? Date.now()) >= sessionMountedAtRef.current - 5000) {
+            showToast(`Cancelled: ${task.artifactTitle}`, 'info');
+          }
+          continue;
+        }
+
+        if (task.state === 'failed') {
+          const errorId = `job-err-${task.jobId}`;
+          if (dismissedErrorIdsRef.current.has(errorId) || notifiedTaskIdsRef.current.has(errorId)) {
+            continue;
+          }
+          notifiedTaskIdsRef.current.add(errorId);
+          shouldRefreshKnowledge = true;
+          notifyTaskResult(
+            `Synora ${task.taskType} Failed`,
+            `${task.artifactTitle}: ${task.failedReason || task.message}`,
+            'error',
+            {
+              id: errorId,
+              artifactId: task.artifactId,
+              taskType: task.taskType,
+              timestamp: task.finishedOn,
+            },
+          );
+          continue;
+        }
+
+        if (notifiedTaskIdsRef.current.has(task.jobId)) continue;
+        if ((task.finishedOn ?? 0) < sessionMountedAtRef.current - 5000) {
+          notifiedTaskIdsRef.current.add(task.jobId);
+          continue;
+        }
+        notifiedTaskIdsRef.current.add(task.jobId);
+        shouldRefreshKnowledge = true;
+
+        if (task.state === 'completed') {
+          if (task.taskType !== 'REINDEX') {
+            const label =
+              task.taskType === 'TRANSLATE'
+                ? 'English translation finished'
+                : task.taskType === 'FORMAT'
+                  ? 'Document formatting finished'
+                  : 'Knowledge capture complete';
+            notifyTaskResult('Synora AI Complete', `${label}: ${task.artifactTitle}`, 'success');
+          }
+        }
+      }
+
+      if (shouldRefreshKnowledge) {
+        await refreshKnowledgeSilent();
+      }
+    } catch {
+      // Ignore transient polling failures
+    }
+  };
+
   useEffect(() => {
     if (token && activeTab === 'KNOWLEDGE') fetchKnowledge();
     if (token && activeTab === 'LEARN') fetchLearn();
     if (token && activeTab === 'DISCOVER') fetchDiscover();
     if (token && activeTab === 'PUBLISH') fetchKnowledge();
   }, [activeTab, token]);
+
+  useEffect(() => {
+    if (!token) return;
+    pollActiveTasks();
+  }, [token]);
+
+  useEffect(() => {
+    if (!token) return;
+    const hasPendingArtifact = artifacts.some((a: any) => a.status === 'pending' || a.status === 'processing');
+    if (activeTasks.length === 0 && !hasPendingArtifact) return;
+
+    const timer = setInterval(() => {
+      pollActiveTasks();
+      if (hasPendingArtifact) {
+        refreshKnowledgeSilent();
+      }
+    }, 1500);
+
+    return () => clearInterval(timer);
+  }, [token, activeTasks.length, artifacts, selectedArtifact?.id]);
 
   useEffect(() => {
     if (token) {
@@ -642,152 +1054,239 @@ function App() {
 
   const fetchDiscover = async () => {
     setIsLoadingDiscover(true);
-    try {
-      const [feedRes, profileRes] = await Promise.all([
-        fetchWithAuth(`${import.meta.env.VITE_API_URL || 'http://localhost:3001'}/discovery/feed`),
-        fetchWithAuth(`${import.meta.env.VITE_API_URL || 'http://localhost:3001'}/discovery/taste-profile`)
-      ]);
-      if (feedRes.ok) setRecommendations(await feedRes.json());
-      if (profileRes.ok) setTasteProfile((await profileRes.json()).profile);
-    } catch (err) {
-      console.error(err);
-    } finally {
-      setIsLoadingDiscover(false);
-    }
+    await runTrackedTask(
+      {
+        taskType: 'DISCOVER',
+        artifactTitle: 'Discovery Feed & Taste Profile',
+        targetTab: 'DISCOVER',
+        stage: 'Discovering',
+        message: 'Loading tailored recommendations',
+        expectedMs: 25_000,
+      },
+      async () => {
+        const [feedRes, profileRes] = await Promise.all([
+          fetchWithAuth(`${import.meta.env.VITE_API_URL || 'http://localhost:3001'}/discovery/feed`),
+          fetchWithAuth(`${import.meta.env.VITE_API_URL || 'http://localhost:3001'}/discovery/taste-profile`),
+        ]);
+        if (!feedRes.ok) throw new Error('Failed to load discovery feed');
+        setRecommendations(await feedRes.json());
+        if (profileRes.ok) setTasteProfile((await profileRes.json()).profile);
+      },
+    );
+    setIsLoadingDiscover(false);
   };
 
   const handleLoadMore = async () => {
     setIsLoadingDiscover(true);
-    try {
-      const res = await fetchWithAuth(`${import.meta.env.VITE_API_URL || 'http://localhost:3001'}/discovery/generate-more`, { method: 'POST' });
-      if (res.ok) {
+    await runTrackedTask(
+      {
+        taskType: 'DISCOVER',
+        artifactTitle: 'Fresh Recommendations',
+        targetTab: 'DISCOVER',
+        stage: 'Discovering',
+        message: 'Generating new concept ideas from your graph',
+        expectedMs: 25_000,
+        successMessage: 'Fresh Discovery recommendations ready!',
+      },
+      async () => {
+        const res = await fetchWithAuth(`${import.meta.env.VITE_API_URL || 'http://localhost:3001'}/discovery/generate-more`, { method: 'POST' });
+        if (!res.ok) throw new Error('Failed to generate more recommendations');
         const data = await res.json();
         setRecommendations(prev => [...prev, ...data]);
-      }
-    } finally {
-      setIsLoadingDiscover(false);
-    }
+      },
+    );
+    setIsLoadingDiscover(false);
   };
 
   const handleCustomTopic = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!customTopic.trim() || isGeneratingCustom) return;
+    const topicLabel = customTopic.trim();
     setIsGeneratingCustom(true);
-    showToast("Generating custom exploration...", "info");
-    try {
-      const res = await fetchWithAuth(`${import.meta.env.VITE_API_URL || 'http://localhost:3001'}/discovery/custom`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ topic: customTopic })
-      });
-      if (res.ok) {
-        showToast("Custom concept sent for processing!", "success");
+    await runTrackedTask(
+      {
+        taskType: 'DISCOVER',
+        artifactTitle: topicLabel,
+        targetTab: 'DISCOVER',
+        stage: 'Exploring',
+        message: 'Searching web & queuing concept',
+        expectedMs: 12_000,
+        successMessage: `Queued "${topicLabel}" for AI analysis!`,
+      },
+      async () => {
+        const res = await fetchWithAuth(`${import.meta.env.VITE_API_URL || 'http://localhost:3001'}/discovery/custom`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ topic: topicLabel }),
+        });
+        if (!res.ok) throw new Error('Failed to generate custom topic');
         setCustomTopic('');
-      } else {
-        throw new Error('Failed to generate custom topic');
+        pollActiveTasks();
+      },
+    );
+    setIsGeneratingCustom(false);
+  };
+
+  const runDocumentTransform = async (
+    artifactId: string,
+    endpoint: 'translate' | 'format',
+    setLoading: (loading: boolean) => void,
+    setProgress: (progress: { current: number; total: number } | null) => void,
+    startMsg: string,
+    failMsg: string,
+  ) => {
+    setLoading(true);
+    setProgress(null);
+    requestDesktopNotifications();
+    showToast(startMsg, "info");
+    try {
+      const res = await fetchWithAuth(
+        `${import.meta.env.VITE_API_URL || 'http://localhost:3001'}/capture/${artifactId}/${endpoint}?async=true`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: modelConfig }),
+        },
+      );
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.message || failMsg);
       }
-    } catch (err) {
+
+      const queued = await res.json();
+      const targetArtifact = artifacts.find((a: any) => a.id === artifactId) || selectedArtifact;
+      setActiveTasks((prev) => {
+        if (prev.some((t: any) => t.jobId === queued.jobId)) return prev;
+        return [
+          ...prev,
+          {
+            jobId: queued.jobId,
+            taskType: queued.taskType || (endpoint === 'translate' ? 'TRANSLATE' : 'FORMAT'),
+            artifactId,
+            artifactTitle: targetArtifact?.title || targetArtifact?.sourceUrl || 'Document',
+            state: 'active',
+            stage: 'Queued',
+            message: queued.message || startMsg,
+            current: 0,
+            total: 0,
+            percent: 2,
+          },
+        ];
+      });
+      await pollActiveTasks();
+    } catch (err: any) {
       console.error(err);
-      showToast("Failed to generate custom topic", "error");
+      showToast(err?.message || `${failMsg} Ensure Ollama and Redis are running.`, "error", 5000);
     } finally {
-      setIsGeneratingCustom(false);
+      setLoading(false);
     }
   };
 
   const handleTranslate = async (artifactId: string) => {
-    setIsTranslating(true);
-    showToast("Translating to English...", "info");
-    try {
-      const res = await fetchWithAuth(`${import.meta.env.VITE_API_URL || 'http://localhost:3001'}/capture/${artifactId}/translate`, {
-        method: 'POST',
-      });
-      if (!res.ok) throw new Error('Translation failed');
-      const updatedArtifact = await res.json();
-      
-      setSelectedArtifact(prev => prev ? { ...prev, ...updatedArtifact } : updatedArtifact);
-      
-      // Update the artifacts list
-      setArtifacts(prev => prev.map(a => a.id === artifactId ? { ...a, ...updatedArtifact } : a));
-      showToast("Translation complete!", "success");
-    } catch (err) {
-      console.error(err);
-      showToast("Translation failed. Ensure Ollama is running.", "error");
-    } finally {
-      setIsTranslating(false);
-    }
+    await runDocumentTransform(
+      artifactId,
+      'translate',
+      setIsTranslating,
+      setTranslationProgress,
+      "Translation queued! Tracking live progress across sections...",
+      "Failed to start translation.",
+    );
   };
 
   const handleFormat = async (artifactId: string) => {
-    setIsFormatting(true);
-    showToast("Formatting document...", "info");
-    try {
-      const res = await fetchWithAuth(`${import.meta.env.VITE_API_URL || 'http://localhost:3001'}/capture/${artifactId}/format`, {
-        method: 'POST',
-      });
-      if (!res.ok) throw new Error('Formatting failed');
-      const updatedArtifact = await res.json();
-      
-      setSelectedArtifact(prev => prev ? { ...prev, ...updatedArtifact } : updatedArtifact);
-      setArtifacts(prev => prev.map(a => a.id === artifactId ? { ...a, ...updatedArtifact } : a));
-      showToast("Formatting complete!", "success");
-    } catch (err) {
-      console.error(err);
-      showToast("Formatting failed. Ensure Ollama is running.", "error");
-    } finally {
-      setIsFormatting(false);
-    }
+    await runDocumentTransform(
+      artifactId,
+      'format',
+      setIsFormatting,
+      setFormatProgress,
+      "Formatting queued! Tracking live progress across sections...",
+      "Failed to start formatting.",
+    );
   };
 
   const handleGenerateSummary = async (artifactId: string) => {
+    const target = artifacts.find((a: any) => a.id === artifactId) || selectedArtifact;
+    const title = target?.title || target?.sourceUrl || 'Document';
     setIsGeneratingSummary(true);
-    showToast("Generating AI Summary...", "info");
-    try {
-      const res = await fetchWithAuth(`${import.meta.env.VITE_API_URL || 'http://localhost:3001'}/capture/${artifactId}/summary`, {
-        method: 'POST',
-      });
-      if (!res.ok) throw new Error('Summary generation failed');
-      const updatedArtifact = await res.json();
-      
-      setSelectedArtifact(prev => prev ? { ...prev, ...updatedArtifact } : updatedArtifact);
-      setArtifacts(prev => prev.map(a => a.id === artifactId ? { ...a, ...updatedArtifact } : a));
-      showToast("Summary generation complete!", "success");
-    } catch (err) {
-      console.error(err);
-      showToast("Summary generation failed. Ensure Ollama is running.", "error");
-    } finally {
-      setIsGeneratingSummary(false);
-    }
+    await runTrackedTask(
+      {
+        taskType: 'SUMMARY',
+        artifactId,
+        artifactTitle: title,
+        targetTab: 'KNOWLEDGE',
+        stage: 'Summarizing',
+        message: 'Generating concise AI summary',
+        expectedMs: 15_000,
+        successMessage: `Summary generated for "${title}"!`,
+      },
+      async (signal) => {
+        const res = await fetchWithAuth(`${import.meta.env.VITE_API_URL || 'http://localhost:3001'}/capture/${artifactId}/summary`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: modelConfig }),
+          signal,
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          throw new Error(err.message || 'Summary generation failed');
+        }
+        const updatedArtifact = await res.json();
+        setSelectedArtifact(prev => prev ? { ...prev, ...updatedArtifact } : updatedArtifact);
+        setArtifacts(prev => prev.map(a => a.id === artifactId ? { ...a, ...updatedArtifact } : a));
+      },
+    );
+    setIsGeneratingSummary(false);
   };
 
   const handleExplore = async (id: string) => {
+    const rec = recommendations.find((r: any) => r.id === id);
+    const title = rec?.title || 'Recommendation';
     setExploringId(id);
-    try {
-      const res = await fetchWithAuth(`${import.meta.env.VITE_API_URL || 'http://localhost:3001'}/discovery/${id}/explore`, { method: 'POST' });
-      if (!res.ok) throw new Error('Failed to explore');
-      setRecommendations(prev => prev.filter(r => r.id !== id));
-      showToast("Artifact generated and sent for processing! Check your Knowledge Graph soon.", "success");
-    } catch (err) {
-      console.error(err);
-    } finally {
-      setExploringId(null);
-    }
+    await runTrackedTask(
+      {
+        taskType: 'DISCOVER',
+        artifactTitle: title,
+        targetTab: 'DISCOVER',
+        stage: 'Fetching Source',
+        message: 'Searching web & queuing article for analysis',
+        expectedMs: 12_000,
+        successMessage: `Queued "${title}"! Watch live indexing progress.`,
+      },
+      async () => {
+        const res = await fetchWithAuth(`${import.meta.env.VITE_API_URL || 'http://localhost:3001'}/discovery/${id}/explore`, { method: 'POST' });
+        if (!res.ok) throw new Error('Failed to explore recommendation');
+        setRecommendations(prev => prev.filter(r => r.id !== id));
+        pollActiveTasks();
+      },
+    );
+    setExploringId(null);
   };
 
   const handleDiveDeeper = async (id: string) => {
+    const rec = recommendations.find((r: any) => r.id === id);
+    const title = rec?.title || 'Concept';
     setDivingId(id);
-    try {
-      const res = await fetchWithAuth(`${import.meta.env.VITE_API_URL || 'http://localhost:3001'}/discovery/${id}/dive-deeper`, { method: 'POST' });
-      if (!res.ok) throw new Error('Failed to dive deeper');
-      const data = await res.json();
-      setNestedRecommendations(prev => ({
-        ...prev,
-        [id]: data
-      }));
-    } catch (err) {
-      console.error(err);
-    } finally {
-      setDivingId(null);
-    }
+    await runTrackedTask(
+      {
+        taskType: 'DISCOVER',
+        artifactTitle: title,
+        targetTab: 'DISCOVER',
+        stage: 'Diving Deeper',
+        message: 'Discovering deeper sub-concepts with AI',
+        expectedMs: 25_000,
+        successMessage: `Generated deeper concepts for "${title}"!`,
+      },
+      async () => {
+        const res = await fetchWithAuth(`${import.meta.env.VITE_API_URL || 'http://localhost:3001'}/discovery/${id}/dive-deeper`, { method: 'POST' });
+        if (!res.ok) throw new Error('Failed to dive deeper');
+        const data = await res.json();
+        setNestedRecommendations(prev => ({
+          ...prev,
+          [id]: data,
+        }));
+      },
+    );
+    setDivingId(null);
   };
 
   const handleReview = async (score: number) => {
@@ -851,8 +1350,11 @@ function App() {
       const data = await response.json();
       setArtifactId(data.artifactId);
       setStatus('success');
-      showToast('Successfully added to Knowledge Graph!', 'success');
+      requestDesktopNotifications();
+      showToast('Queued for AI analysis! Watch live progress below.', 'success');
       setInputValue('');
+      refreshKnowledgeSilent();
+      pollActiveTasks();
     } catch (err: any) {
       console.error(err);
       setStatus('error');
@@ -887,61 +1389,78 @@ function App() {
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let assistantText = '';
-      
+      let sseBuffer = '';
+
+      const processChatBlock = (msg: string) => {
+        const dataLines = msg
+          .split(/\r?\n/)
+          .filter(line => line.startsWith('data:'))
+          .map(line => line.slice(5).trimStart());
+        if (dataLines.length === 0) return;
+
+        try {
+          const data = JSON.parse(dataLines.join('\n'));
+          if (data.type === 'session_info') {
+            setCurrentSessionId(prev => {
+              if (prev !== data.sessionId) {
+                fetchChatSessions();
+              }
+              return data.sessionId;
+            });
+          } else if (data.type === 'log') {
+            setChatHistory(prev => {
+              const newHistory = [...prev];
+              const lastMsg = newHistory[newHistory.length - 1];
+              const existingLogs = [...(lastMsg.agentLogs || [])];
+
+              // If a 'done' log arrives for the same action as a 'pending' log,
+              // update the existing entry in-place instead of appending a duplicate.
+              if (data.log.status === 'done') {
+                const pendingIdx = existingLogs.findLastIndex(
+                  (l: any) => l.action === data.log.action && l.status === 'pending'
+                );
+                if (pendingIdx !== -1) {
+                  existingLogs[pendingIdx] = data.log;
+                  newHistory[newHistory.length - 1] = { ...lastMsg, agentLogs: existingLogs };
+                  return newHistory;
+                }
+              }
+
+              // Otherwise append as a new entry
+              newHistory[newHistory.length - 1] = { ...lastMsg, agentLogs: [...existingLogs, data.log] };
+              return newHistory;
+            });
+          } else if (data.type === 'metadata') {
+            setChatHistory(prev => {
+              const newHistory = [...prev];
+              const lastMsg = newHistory[newHistory.length - 1];
+              newHistory[newHistory.length - 1] = { ...lastMsg, sources: data.sources || [] };
+              return newHistory;
+            });
+          } else if (data.type === 'text') {
+            assistantText += data.text;
+            setChatHistory(prev => {
+              const newHistory = [...prev];
+              newHistory[newHistory.length - 1] = { ...newHistory[newHistory.length - 1], content: assistantText };
+              return newHistory;
+            });
+          }
+        } catch {}
+      };
+
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
-        const chunk = decoder.decode(value, { stream: true });
-        const messages = chunk.split('\n\n').filter(Boolean);
-        
+        sseBuffer += decoder.decode(value, { stream: true });
+        const messages = sseBuffer.split(/\r?\n\r?\n/);
+        sseBuffer = messages.pop() ?? '';
+
         for (const msg of messages) {
-          if (msg.startsWith('data: ')) {
-            const dataStr = msg.substring(6);
-            try {
-              const data = JSON.parse(dataStr);
-              if (data.type === 'session_info') {
-                setCurrentSessionId(data.sessionId);
-              } else if (data.type === 'log') {
-                setChatHistory(prev => {
-                  const newHistory = [...prev];
-                  const lastMsg = newHistory[newHistory.length - 1];
-                  const existingLogs = [...(lastMsg.agentLogs || [])];
-                  
-                  // If a 'done' log arrives for the same action as a 'pending' log,
-                  // update the existing entry in-place instead of appending a duplicate.
-                  if (data.log.status === 'done') {
-                    const pendingIdx = existingLogs.findLastIndex(
-                      (l: any) => l.action === data.log.action && l.status === 'pending'
-                    );
-                    if (pendingIdx !== -1) {
-                      existingLogs[pendingIdx] = data.log;
-                      newHistory[newHistory.length - 1] = { ...lastMsg, agentLogs: existingLogs };
-                      return newHistory;
-                    }
-                  }
-                  
-                  // Otherwise append as a new entry
-                  newHistory[newHistory.length - 1] = { ...lastMsg, agentLogs: [...existingLogs, data.log] };
-                  return newHistory;
-                });
-              } else if (data.type === 'metadata') {
-                setChatHistory(prev => {
-                  const newHistory = [...prev];
-                  const lastMsg = newHistory[newHistory.length - 1];
-                  newHistory[newHistory.length - 1] = { ...lastMsg, sources: data.sources || [] };
-                  return newHistory;
-                });
-              } else if (data.type === 'text') {
-                assistantText += data.text;
-                setChatHistory(prev => {
-                  const newHistory = [...prev];
-                  newHistory[newHistory.length - 1] = { ...newHistory[newHistory.length - 1], content: assistantText };
-                  return newHistory;
-                });
-              }
-            } catch(e) {}
-          }
+          if (msg.trim()) processChatBlock(msg);
         }
+      }
+      if (sseBuffer.trim()) {
+        processChatBlock(sseBuffer);
       }
       
       // Auto-speak response if enabled
@@ -1262,19 +1781,147 @@ function App() {
   }
 
   return (
-    <div className="min-h-screen flex flex-col items-center justify-center p-4 md:p-6 print:p-0 relative overflow-hidden h-screen">
+    <div className="h-screen w-full flex flex-col items-center p-3 md:p-4 lg:p-5 print:p-0 relative overflow-hidden bg-synora-bg">
       
-      {/* Global Toast Notification */}
+      {/* Persistent Error Stack — remains visible until manually dismissed */}
+      {persistentErrors.length > 0 && (
+        <div className="fixed top-4 left-4 z-[220] w-[min(92vw,30rem)] max-h-[60vh] overflow-y-auto custom-scrollbar flex flex-col gap-2">
+          {persistentErrors.length > 1 && (
+            <div className="flex justify-end">
+              <button
+                onClick={clearAllPersistentErrors}
+                className="text-[11px] font-semibold px-2.5 py-1 rounded-full bg-red-950/90 border border-red-500/40 text-red-300 hover:bg-red-900/90 transition-colors"
+              >
+                Clear all ({persistentErrors.length})
+              </button>
+            </div>
+          )}
+          {persistentErrors.map((err) => (
+            <div
+              key={err.id}
+              role="alert"
+              className="bg-red-950/95 backdrop-blur-xl border border-red-500/50 shadow-2xl rounded-xl p-3.5 text-red-100 flex flex-col gap-2 select-text"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <X className="w-4 h-4 text-red-400 shrink-0" />
+                  <span className="text-xs font-bold uppercase tracking-wider text-red-300 truncate">
+                    {err.title}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <span className="text-[10px] text-red-300/70">
+                    {new Date(err.timestamp).toLocaleTimeString()}
+                  </span>
+                  <button
+                    onClick={() => dismissPersistentError(err.id)}
+                    aria-label="Dismiss error"
+                    title="Dismiss error"
+                    className="p-1 rounded-md text-red-300 hover:text-white hover:bg-red-500/30 transition-colors"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+              <p className="text-xs leading-relaxed text-red-100/95 whitespace-pre-wrap break-words">
+                {err.message}
+              </p>
+              {err.artifactId && (
+                <div className="flex justify-end">
+                  <button
+                    onClick={() => {
+                      const art = artifacts.find((a: any) => a.id === err.artifactId);
+                      if (art) {
+                        setSelectedArtifact(art);
+                        setActiveTab('KNOWLEDGE');
+                      }
+                    }}
+                    className="text-[11px] font-semibold px-2.5 py-1 rounded-md bg-red-500/20 hover:bg-red-500/30 text-red-200 border border-red-400/30 transition-colors"
+                  >
+                    Open Document
+                  </button>
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Global Toast Notification (Info / Success) */}
       {toast && (
-        <div className={`fixed top-4 left-4 z-[200] px-4 py-2 rounded-full shadow-lg border backdrop-blur-md flex items-center gap-2 animate-fade-in ${
-          toast.type === 'error' ? 'bg-red-500/10 border-red-500/20 text-red-400' :
+        <div className={`fixed ${persistentErrors.length > 0 ? 'bottom-5 left-4' : 'top-4 left-4'} z-[200] px-4 py-2 rounded-full shadow-lg border backdrop-blur-md flex items-center gap-2 animate-fade-in max-w-md ${
           toast.type === 'success' ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-400' :
-          'bg-synora-surface/80 border-synora-border text-white'
+          'bg-synora-surface/90 border-synora-border text-white'
         }`}>
-          {toast.type === 'error' && <X className="w-4 h-4" />}
-          {toast.type === 'success' && <CheckCircle className="w-4 h-4" />}
-          {toast.type === 'info' && <MessageCircle className="w-4 h-4 text-synora-accent" />}
-          <span className="text-sm font-medium">{toast.message}</span>
+          {toast.type === 'success' && <CheckCircle className="w-4 h-4 shrink-0" />}
+          {toast.type === 'info' && <MessageCircle className="w-4 h-4 text-synora-accent shrink-0" />}
+          <span className="text-sm font-medium break-words">{toast.message}</span>
+          <button
+            onClick={() => setToast(null)}
+            aria-label="Close notification"
+            className="ml-1 p-0.5 rounded-full hover:bg-white/10 transition-colors shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Global Active AI Tasks Progress Panel (BullMQ + Client AI Actions) */}
+      {allActiveTasks.length > 0 && (
+        <div className="fixed bottom-5 right-5 z-[190] w-80 md:w-96 flex flex-col gap-2 pointer-events-auto">
+          {allActiveTasks.map((task: any) => (
+            <div
+              key={task.jobId}
+              onClick={() => {
+                if (task.artifactId) {
+                  const art = artifacts.find((a: any) => a.id === task.artifactId);
+                  if (art) {
+                    setSelectedArtifact(art);
+                    setActiveTab('KNOWLEDGE');
+                    return;
+                  }
+                }
+                if (task.targetTab) {
+                  setActiveTab(task.targetTab);
+                }
+              }}
+              className="bg-synora-surface/95 backdrop-blur-xl border border-synora-accent/40 shadow-2xl rounded-xl p-3.5 cursor-pointer hover:border-synora-accent transition-all"
+            >
+              <div className="flex items-center justify-between gap-2 mb-1.5">
+                <span className="text-[11px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-synora-accent/15 text-synora-accent border border-synora-accent/30 flex items-center gap-1.5">
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                  {task.stage || task.taskType}
+                </span>
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-bold text-white tabular-nums">{task.percent ?? 0}%</span>
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleCancelTask(task);
+                    }}
+                    disabled={cancellingTaskIds.has(String(task.jobId)) || task.stage === 'Cancelling'}
+                    className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold bg-red-500/10 text-red-300 border border-red-500/25 hover:bg-red-500/25 hover:text-red-200 transition-colors flex items-center gap-1 disabled:opacity-50"
+                    title="Cancel this AI operation"
+                  >
+                    <X className="w-3 h-3" />
+                    {task.stage === 'Cancelling' ? 'Stopping' : 'Cancel'}
+                  </button>
+                </div>
+              </div>
+              <p className="text-xs font-semibold text-white truncate" title={task.artifactTitle}>
+                {task.artifactTitle}
+              </p>
+              <p className="text-[11px] text-synora-text-secondary mt-0.5 truncate">
+                {task.message}
+              </p>
+              <div className="w-full h-1.5 bg-synora-bg rounded-full overflow-hidden mt-2">
+                <div
+                  className="h-full bg-synora-accent transition-all duration-300 rounded-full"
+                  style={{ width: `${Math.max(4, Math.min(100, task.percent ?? 5))}%` }}
+                />
+              </div>
+            </div>
+          ))}
         </div>
       )}
 
@@ -1305,66 +1952,80 @@ function App() {
         </div>
       )}
 
-      <div className="fixed top-[-10%] left-[-10%] w-[40%] h-[40%] bg-synora-accent/20 rounded-full blur-[120px] pointer-events-none" />
-      <div className="fixed bottom-[-10%] right-[-10%] w-[30%] h-[30%] bg-synora-accent/10 rounded-full blur-[100px] pointer-events-none" />
+      {/* Slow-drifting ambient aurora glow orbs */}
+      <div className="floating-orb fixed top-[-14%] left-[-6%] w-[420px] h-[420px] bg-indigo-500/20 rounded-full blur-[120px] pointer-events-none" />
+      <div className="floating-orb-delayed fixed bottom-[-12%] right-[-5%] w-[400px] h-[400px] bg-emerald-500/12 rounded-full blur-[130px] pointer-events-none" />
+      <div className="floating-orb fixed top-[35%] right-[18%] w-[280px] h-[280px] bg-violet-500/12 rounded-full blur-[110px] pointer-events-none" />
 
-      <div className="absolute top-6 right-6 z-50 flex items-center gap-3">
-        <button 
-          onClick={() => setIsSettingsOpen(true)} 
-          className="flex items-center justify-center w-10 h-10 bg-synora-surface border border-synora-border rounded-lg text-synora-text-secondary hover:text-white hover:border-synora-accent/50 transition-colors shadow-lg"
-          title="Settings"
-        >
-          <Settings className="w-5 h-5" />
-        </button>
-        <button onClick={handleLogout} className="flex items-center gap-2 px-4 py-2 bg-synora-surface border border-synora-border rounded-lg text-synora-text-secondary hover:text-white hover:border-synora-accent/50 transition-colors shadow-lg">
-          <LogOut className="w-4 h-4" /> Logout
-        </button>
-      </div>
+      <div className="w-full max-w-[1460px] z-10 flex flex-col h-full min-h-0 gap-4">
 
-      <div className="w-full max-w-5xl z-10 flex flex-col h-full animate-fade-in">
-        
-        {/* Header & Tabs */}
-        <div className="text-center mb-6 w-full shrink-0 print:hidden">
-          <div className="inline-flex items-center justify-center p-3 bg-synora-surface rounded-2xl mb-4 border border-synora-border shadow-lg">
-            <Sparkles className="w-8 h-8 text-synora-accent" />
+        {/* Floating Curved Pill Island Navbar */}
+        <header className="w-full shrink-0 print:hidden flex items-center justify-between gap-3 px-1 pt-0.5">
+          {/* Left Floating Brand Pill */}
+          <div className="glass-island rounded-full px-3.5 py-2 flex items-center gap-2.5 shrink-0">
+            <div className="w-7 h-7 rounded-full bg-gradient-to-br from-indigo-500 to-violet-500 flex items-center justify-center shadow-lg shadow-indigo-500/40 shrink-0">
+              <Sparkles className="w-3.5 h-3.5 text-white" />
+            </div>
+            <span className="text-sm font-bold tracking-tight text-white pr-1">Synora</span>
           </div>
-          <h1 className="text-4xl md:text-5xl font-bold mb-6 tracking-tight">Synora Engine</h1>
-          
-          <div className="flex bg-synora-surface/50 backdrop-blur-md p-1.5 rounded-2xl border border-synora-border shadow-xl w-full mx-auto max-w-4xl overflow-x-auto custom-scrollbar">
-            {(['CAPTURE', 'KNOWLEDGE', 'LEARN', 'CHAT', 'DISCOVER', 'CREATE', 'PUBLISH'] as Tab[]).map((tab) => (
-              <button
-                key={tab}
-                onClick={() => { 
-                  setActiveTab(tab); 
-                  setSelectedArtifact(null); 
-                  setArtifactDiagram(null); 
-                  if (tab !== 'CREATE') {
-                    setActiveDraftId(null);
-                    setDraftText('');
-                    setDraftTitle('');
-                  }
-                }}
-                className={`flex-1 flex min-w-[100px] items-center justify-center gap-2 py-3 px-2 rounded-xl font-medium transition-all duration-300 ${
-                  activeTab === tab
-                    ? 'bg-synora-bg text-synora-text-primary shadow-md border border-synora-border/50 scale-100'
-                    : 'text-synora-text-secondary hover:text-synora-text-primary scale-95'
-                }`}
-              >
-                {tab === 'CAPTURE' && <Link className="w-4 h-4 shrink-0" />}
-                {tab === 'KNOWLEDGE' && <BrainCircuit className="w-4 h-4 shrink-0" />}
-                {tab === 'LEARN' && <GraduationCap className="w-4 h-4 shrink-0" />}
-                {tab === 'CHAT' && <MessageSquare className="w-4 h-4 shrink-0" />}
-                {tab === 'DISCOVER' && <Compass className="w-4 h-4 shrink-0" />}
-                {tab === 'CREATE' && <FileText className="w-4 h-4 shrink-0" />}
-                {tab === 'PUBLISH' && <Rss className="w-4 h-4 shrink-0" />}
-                <span className="truncate">{tab.charAt(0) + tab.slice(1).toLowerCase()}</span>
-              </button>
-            ))}
-          </div>
-        </div>
 
-        {/* Dynamic Content Area */}
-        <div className="w-full flex-1 overflow-hidden animate-fade-in flex flex-col min-h-0">
+          {/* Center Floating Navigation Dock */}
+          <nav className="glass-island rounded-full p-1.5 flex items-center gap-1 overflow-x-auto custom-scrollbar min-w-0">
+            {(['CAPTURE', 'KNOWLEDGE', 'LEARN', 'CHAT', 'DISCOVER', 'CREATE', 'PUBLISH'] as Tab[]).map((tab) => {
+              const active = activeTab === tab;
+              return (
+                <button
+                  key={tab}
+                  onClick={() => {
+                    setActiveTab(tab);
+                    setSelectedArtifact(null);
+                    setArtifactDiagram(null);
+                    if (tab !== 'CREATE') {
+                      setActiveDraftId(null);
+                      setDraftText('');
+                      setDraftTitle('');
+                    }
+                  }}
+                  className={`flex items-center justify-center gap-1.5 py-1.5 px-3.5 rounded-full text-xs font-medium whitespace-nowrap transition-all duration-300 ${
+                    active
+                      ? 'bg-gradient-to-r from-indigo-500 to-violet-500 text-white shadow-lg shadow-indigo-500/35'
+                      : 'text-synora-text-secondary hover:text-white hover:bg-white/6'
+                  }`}
+                >
+                  {tab === 'CAPTURE' && <Link className="w-3.5 h-3.5 shrink-0" />}
+                  {tab === 'KNOWLEDGE' && <BrainCircuit className="w-3.5 h-3.5 shrink-0" />}
+                  {tab === 'LEARN' && <GraduationCap className="w-3.5 h-3.5 shrink-0" />}
+                  {tab === 'CHAT' && <MessageSquare className="w-3.5 h-3.5 shrink-0" />}
+                  {tab === 'DISCOVER' && <Compass className="w-3.5 h-3.5 shrink-0" />}
+                  {tab === 'CREATE' && <FileText className="w-3.5 h-3.5 shrink-0" />}
+                  {tab === 'PUBLISH' && <Rss className="w-3.5 h-3.5 shrink-0" />}
+                  <span>{tab.charAt(0) + tab.slice(1).toLowerCase()}</span>
+                </button>
+              );
+            })}
+          </nav>
+
+          {/* Right Floating Action Pills */}
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              onClick={() => setIsSettingsOpen(true)}
+              className="glass-island w-10 h-10 rounded-full flex items-center justify-center text-synora-text-secondary hover:text-white hover:scale-105 transition-all"
+              title="Settings"
+            >
+              <Settings className="w-4 h-4" />
+            </button>
+            <button
+              onClick={handleLogout}
+              className="glass-island h-10 px-4 rounded-full flex items-center gap-1.5 text-xs font-medium text-synora-text-secondary hover:text-white hover:scale-[1.03] transition-all"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span className="hidden md:inline">Logout</span>
+            </button>
+          </div>
+        </header>
+
+        {/* Dynamic Workspace Area */}
+        <main className="w-full flex-1 overflow-hidden flex flex-col min-h-0">
           
           {/* CAPTURE TAB */}
           {activeTab === 'CAPTURE' && (
@@ -1381,6 +2042,17 @@ function App() {
               handleCaptureSubmit={handleCaptureSubmit}
               isListening={isListening}
               toggleListening={toggleListening}
+              recentArtifacts={artifacts.slice(0, 5)}
+              onOpenArtifact={(art: any) => {
+                setSelectedArtifact(art);
+                setKnowledgeView('LIST');
+                setActiveTab('KNOWLEDGE');
+              }}
+              onGoToKnowledge={() => {
+                setSelectedArtifact(null);
+                setKnowledgeView('LIST');
+                setActiveTab('KNOWLEDGE');
+              }}
             />
           )}
 
@@ -1409,11 +2081,19 @@ function App() {
   insights={insights}
   isFetchingWiki={isFetchingWiki}
   isFormatting={isFormatting}
+  formatProgress={formatProgress}
   isGeneratingDiagram={isGeneratingDiagram}
   isGeneratingInsights={isGeneratingInsights}
   isGeneratingSummary={isGeneratingSummary}
   isLoadingKnowledge={isLoadingKnowledge}
   isTranslating={isTranslating}
+  translationProgress={translationProgress}
+  activeTasks={allActiveTasks}
+  cancellingTaskIds={cancellingTaskIds}
+  onCancelTask={handleCancelTask}
+  persistentErrors={persistentErrors}
+  onDismissError={dismissPersistentError}
+  runTrackedTask={runTrackedTask}
   knowledgeView={knowledgeView}
   newAnnotation={newAnnotation}
   radialCategories={radialCategories}
@@ -1583,9 +2263,10 @@ function App() {
   setPublishSelectedTopics={setPublishSelectedTopics}
   setPublishStyle={setPublishStyle}
   topics={topics}
+  runTrackedTask={runTrackedTask}
 />
 )}
-</div>
+        </main>
       </div>
       
       {/* Modals */}

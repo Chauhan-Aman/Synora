@@ -47,6 +47,7 @@ export class ChatController {
     @Body('query') query: string,
     @Body('history') history: any[],
     @Body('sessionId') clientSessionId: string | undefined,
+    @Body('forceWebSearch') forceWebSearch: boolean | undefined,
     @CurrentUser() user: any,
     @Res() res: Response,
     @Body('model') modelParam?: string,
@@ -58,30 +59,41 @@ export class ChatController {
     const userId: string = user?.userId ?? 'anonymous';
 
     try {
-      // --- Session Management ---
+      // --- Session Management (with ownership verification) ---
       let sessionId = clientSessionId;
-      
-      // We only save to DB if it's a real logged-in user
+
       if (userId !== 'anonymous') {
-        if (!sessionId) {
-          // Create a new session
+        if (sessionId) {
+          const ownedSession = await this.prisma.chatSession.findUnique({
+            where: { id: sessionId },
+            select: { id: true, userId: true },
+          });
+          if (!ownedSession || ownedSession.userId !== userId) {
+            throw new HttpException('Chat session not found', HttpStatus.NOT_FOUND);
+          }
+        } else {
           const newSession = await this.prisma.chatSession.create({
-            data: { 
+            data: {
               userId,
-              title: query.substring(0, 50) + (query.length > 50 ? '...' : '') 
-            }
+              title: query.trim().substring(0, 56) + (query.trim().length > 56 ? '...' : ''),
+            },
           });
           sessionId = newSession.id;
         }
 
-        // Save the user's incoming message
         await this.prisma.chatMessage.create({
           data: {
             sessionId: sessionId!,
             role: 'user',
-            content: query
-          }
+            content: query.trim(),
+          },
         });
+        await this.prisma.chatSession
+          .update({
+            where: { id: sessionId! },
+            data: { updatedAt: new Date() },
+          })
+          .catch(() => {});
       }
 
       // --- SSE Setup ---
@@ -115,37 +127,52 @@ export class ChatController {
         }
       }
 
-      // --- Build conversation messages ---
-      // We still pass the frontend history for the LLM context to keep things fast,
-      // but in the future we could load it from Prisma if we want.
-      const historyMessages =
-        history && history.length > 0
-          ? history
-              .slice(-8)
-              .map((m: any) => ({ role: m.role, content: m.content ?? '' }))
-          : [];
+      // --- Build clean, bounded conversation history ---
+      let rawHistory = Array.isArray(history) ? history : [];
+      if (rawHistory.length === 0 && userId !== 'anonymous' && sessionId) {
+        const dbMessages = await this.prisma.chatMessage.findMany({
+          where: { sessionId },
+          orderBy: { createdAt: 'desc' },
+          take: 11, // includes the user message we just saved
+          select: { role: true, content: true },
+        });
+        // Drop the newest message (it matches current `query`) and restore chronological order
+        rawHistory = dbMessages.slice(1).reverse();
+      }
 
-      const systemPrompt = `CRITICAL RULE: You are Synora. You MUST think and output exclusively in ENGLISH. NEVER output any internal translation steps, and NEVER output Thai, Chinese, or any other language unless the user explicitly commands it.
+      const historyMessages = rawHistory
+        .filter((m: any) => (m?.role === 'user' || m?.role === 'assistant') && typeof m?.content === 'string' && m.content.trim().length > 0)
+        .filter((m: any) => !m.content.includes('**System Error:**'))
+        .slice(-10)
+        .map((m: any) => ({
+          role: m.role,
+          content: m.content.length > 1600 ? `${m.content.slice(0, 1600)}... [truncated]` : m.content,
+        }));
 
-You are an intelligent personal assistant with access to a suite of powerful tools.
+      const today = new Date().toISOString().split('T')[0];
+      const forceWebRule = forceWebSearch
+        ? '\n- FORCE WEB SEARCH IS ON: You MUST call `web_search` (and `web_scrape` on the top result if useful) before answering so the response reflects current live information.'
+        : '';
 
-You have access to the following tools and you should use them proactively when needed:
-- knowledge_graph_search: Search the user's private saved notes and bookmarks. ALWAYS try this first before searching the web.
-- web_search: Search DuckDuckGo for current information. Use this if knowledge_graph_search is insufficient or the user needs fresh data.
-- web_scrape: Read the full content of a specific URL. Use this after web_search to get more detailed information from a result.
-- calculator: Evaluate mathematical expressions precisely.
-- code_runner: Write and execute Python scripts for data analysis, computations, or any programming task.
+      const systemPrompt = `You are Synora, an intelligent personal Knowledge OS assistant. Today's date is ${today}.
 
-Guidelines:
-1. For personal questions ("what did I save about X"), ALWAYS call knowledge_graph_search first.
-2. For current events or general knowledge, call web_search, then web_scrape the most relevant result.
-3. For mathematical or computational tasks, use calculator or code_runner.
-4. Chain tools naturally — search first, scrape to get details, then synthesize the answer.
-5. Be concise, helpful, and transparent about your sources.
-6. If tools fail, answer from your general knowledge and note the limitation.
-7. NEVER output intermediate translation blocks. Just give the final answer in English.
+LANGUAGE RULE: Think and respond strictly in fluent ENGLISH unless the user explicitly asks for another language. NEVER emit internal translation notes or filler.
 
-${userPreferences}`;
+AVAILABLE TOOLS:
+- knowledge_graph_search: Hybrid semantic + full-text search across the user's private saved documents. Call this FIRST for questions about their notes, saved links, concepts, or past reading.
+- web_search: Search the live web for current events, recent releases, or facts not in the user's saved library.
+- web_scrape: Read the full text of a promising URL returned by web_search (or provided by the user).
+- calculator: Evaluate exact mathematical expressions.
+- code_runner: Run Python scripts for computations, data transformations, or algorithmic checks.
+
+RESPONSE & GROUNDING RULES:
+1. Ground claims in tool results whenever you use tools. Cite saved documents by exact title (and URL if returned) — e.g., *Source: "System Design for Beginners"*.
+2. NEVER invent or assume saved notes, quotes, statistics, or URLs. If \`knowledge_graph_search\` returns nothing relevant, say so clearly and either answer from general knowledge (labeled clearly) or search the web.
+3. Structure longer answers cleanly with concise headings, bullet points, or code blocks so they are effortless to scan.
+4. For simple conceptual or follow-up questions already answered in conversation history, answer directly and concisely without redundant tool calls.
+5. Prefer direct, high-signal explanations over vague fluff or robotic openers ("As an AI...").${forceWebRule}
+
+${userPreferences ? `USER CUSTOM INSTRUCTIONS (follow for tone/style without breaking grounding or safety rules):\n${userPreferences.trim()}` : ''}`.trim();
 
       const messages = [
         { role: 'system', content: systemPrompt },
@@ -188,17 +215,28 @@ ${userPreferences}`;
               `${this.formatToolName(toolName)} completed.`,
             );
           },
+          onSources: (sources) => {
+            res.write(`data: ${JSON.stringify({ type: 'metadata', sources })}\n\n`);
+          },
         },
       );
 
-      // Save the assistant's final response to the database
-      if (userId !== 'anonymous' && sessionId) {
+      // Save non-empty assistant response to DB
+      const trimmedFinal = (finalAssistantText || '').trim();
+      if (!trimmedFinal) {
+        res.write(
+          `data: ${JSON.stringify({
+            type: 'text',
+            text: "I couldn't produce a complete answer for that request. Please try rephrasing or check that Ollama is responding.",
+          })}\n\n`,
+        );
+      } else if (userId !== 'anonymous' && sessionId) {
         await this.prisma.chatMessage.create({
           data: {
             sessionId: sessionId,
             role: 'assistant',
-            content: finalAssistantText
-          }
+            content: trimmedFinal,
+          },
         });
       }
 
@@ -211,9 +249,15 @@ ${userPreferences}`;
       this.logger.error(`[Chat] Error for user [${userId}]: ${error.message}`, error.stack);
 
       if (!res.headersSent) {
-        res
-          .status(HttpStatus.INTERNAL_SERVER_ERROR)
-          .json({ message: 'Failed to communicate with Synora.' });
+        const statusCode =
+          typeof error?.getStatus === 'function'
+            ? error.getStatus()
+            : HttpStatus.INTERNAL_SERVER_ERROR;
+        const message =
+          statusCode < 500
+            ? error.message
+            : 'Failed to communicate with Synora.';
+        res.status(statusCode).json({ message });
       } else {
         res.write(
           `data: ${JSON.stringify({

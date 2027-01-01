@@ -4,6 +4,23 @@ import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { CurrentUser } from '../auth/current-user.decorator';
 import { PublishService } from './publish.service';
 
+const TONE_MAP: Record<string, string> = {
+  professional: 'authoritative, crisp, and professional',
+  conversational: 'conversational, clear, and engaging (using "you" and "we")',
+  academic: 'formal, rigorous, and analytical with precise terminology',
+};
+
+function formatStyleAndPrefs(style: string, preferences: string): { tone: string; prefBlock: string } {
+  const tone = TONE_MAP[style] || TONE_MAP.conversational;
+  const prefBlock = preferences
+    ? `\nUSER CUSTOM INSTRUCTIONS (apply to voice/structure without inventing facts):\n${preferences}\n`
+    : '';
+  return { tone, prefBlock };
+}
+
+const GROUNDING_RULE =
+  'GROUNDING: Base claims, examples, and technical details strictly on the KNOWLEDGE BASE below. NEVER fabricate statistics, fake case studies, URLs, or personal anecdotes not supported by the source material.';
+
 @UseGuards(JwtAuthGuard)
 @Controller('publish')
 export class PublishController {
@@ -27,30 +44,26 @@ export class PublishController {
     @CurrentUser() user: any,
     @Res() res: Response,
   ) {
-    this.logger.log(`Generating blog post for user ${user.userId}`);
+    this.logger.log(`Generating blog post for user ${user.userId} (style=${style || 'conversational'})`);
     this.setupSseHeaders(res);
 
-    const toneMap: Record<string, string> = {
-      professional: 'authoritative and professional',
-      conversational: 'conversational and engaging, using "you" and "we"',
-      academic: 'formal and analytical, citing key concepts',
-    };
-    const tone = toneMap[style] || 'conversational and engaging';
-
-    const promptFactory = (context: string) => `You are an expert blog writer. Write a complete, well-structured blog post based on the following knowledge base content.
+    const promptFactory = (context: string, prefs: string) => {
+      const { tone, prefBlock } = formatStyleAndPrefs(style, prefs);
+      return `You are an expert technical blog writer. Write a rich, cohesive blog post synthesizing the author's saved knowledge base.
+${prefBlock}
+${GROUNDING_RULE}
 
 KNOWLEDGE BASE:
-${context || 'General knowledge on the selected topics.'}
+${context || 'No specific saved documents matched — write a concise primer strictly scoped to the selected topic.'}
 
 INSTRUCTIONS:
-- Write in a ${tone} tone.
-- Write in first person as the author sharing their personal knowledge.
-- Use markdown formatting: # for main title, ## for sections, **bold** for key terms.
-- Include an engaging introduction, 3-5 well-developed sections, and a strong conclusion.
-- Target length: 600-900 words.
-- Do NOT include any preamble or meta-commentary. Start directly with the # title.
-
-Begin the blog post now:`;
+- Tone: ${tone}.
+- Write in first person as the author distilling what they studied.
+- Use clean markdown: # title, ## sections, **bold** key concepts, bullet lists or code snippets where helpful.
+- Include a compelling opening, 3-5 substantive sections with concrete details from the notes, a concise takeaway/conclusion, and a short "References" bullet list of cited document titles.
+- Target length: 700-1000 words.
+- Output ONLY the post starting directly with \`# \`. No preamble or meta-commentary.`;
+    };
 
     await this.publishService.streamPublish(user.userId, topicIds, artifactIds, promptFactory, res, model);
   }
@@ -64,25 +77,27 @@ Begin the blog post now:`;
     @CurrentUser() user: any,
     @Res() res: Response,
   ) {
-    this.logger.log(`Generating LinkedIn post for user ${user.userId}`);
+    this.logger.log(`Generating LinkedIn post for user ${user.userId} (style=${style || 'professional'})`);
     this.setupSseHeaders(res);
 
-    const promptFactory = (context: string) => `You are an expert LinkedIn content creator. Write a high-engagement LinkedIn post based on the following knowledge.
+    const promptFactory = (context: string, prefs: string) => {
+      const { tone, prefBlock } = formatStyleAndPrefs(style || 'professional', prefs);
+      return `You are a sharp LinkedIn technical writer. Draft a high-signal LinkedIn post grounded in the author's saved notes.
+${prefBlock}
+${GROUNDING_RULE}
 
 KNOWLEDGE BASE:
-${context || 'General knowledge on the selected topics.'}
+${context || 'No specific saved documents matched — focus on core practical takeaways.'}
 
 INSTRUCTIONS:
-- Write in first person, sharing genuine insight.
-- Start with a compelling hook sentence (no generic openers like "I'm excited to share").
-- Use short paragraphs (1-2 sentences max) for readability.
-- Include 3-5 relevant emojis naturally placed.
-- End with a thought-provoking question to drive comments.
-- Add 5-8 relevant hashtags on the last line.
-- Target length: 200-300 words.
-- Do NOT use markdown headers. Output plain text with line breaks.
-
-Begin the LinkedIn post now:`;
+- Tone: ${tone}.
+- Open with a strong, specific insight hook (avoid clichés like "I'm thrilled to share" or "In today's fast-paced world").
+- Short scannable paragraphs (1-2 sentences each) with concrete takeaways from the notes.
+- Use at most 2-3 restrained emojis (zero if academic tone).
+- Close with a thoughtful, specific question to spark discussion, followed by 4-6 focused hashtags on the last line.
+- Target length: 180-280 words.
+- Output plain text with line breaks (no markdown # headers). No preamble.`;
+    };
 
     await this.publishService.streamPublish(user.userId, topicIds, artifactIds, promptFactory, res, model);
   }
@@ -96,24 +111,25 @@ Begin the LinkedIn post now:`;
     @CurrentUser() user: any,
     @Res() res: Response,
   ) {
-    this.logger.log(`Generating Twitter thread for user ${user.userId}`);
+    this.logger.log(`Generating Twitter thread for user ${user.userId} (style=${style || 'conversational'})`);
     this.setupSseHeaders(res);
 
-    const promptFactory = (context: string) => `You are an expert Twitter/X thread writer. Create a high-engagement tweet thread based on the following knowledge.
+    const promptFactory = (context: string, prefs: string) => {
+      const { tone, prefBlock } = formatStyleAndPrefs(style, prefs);
+      return `You are an expert X/Twitter thread editor. Turn the saved notes below into a tight, high-value 6-tweet thread.
+${prefBlock}
+${GROUNDING_RULE}
 
 KNOWLEDGE BASE:
-${context || 'General knowledge on the selected topics.'}
+${context || 'No specific saved documents matched — focus on core principles.'}
 
 INSTRUCTIONS:
-- Write exactly 6 tweets numbered as 1/, 2/, 3/, 4/, 5/, 6/.
-- Tweet 1/ must be a powerful hook that makes people want to read on.
-- Each tweet MUST be under 260 characters (leave room for the number).
-- Each tweet should be on its own line, separated by a blank line.
-- The last tweet (6/) should be a call-to-action or summary.
-- Add 2-3 relevant hashtags only on the last tweet.
-- Do NOT use markdown. Output plain numbered tweets only.
-
-Begin the Twitter thread now:`;
+- Tone: ${tone}.
+- Output EXACTLY 6 tweets labeled \`1/\`, \`2/\`, \`3/\`, \`4/\`, \`5/\`, \`6/\`, separated by blank lines.
+- Each tweet MUST be strictly under 260 characters (including the label).
+- \`1/\` = crisp insight hook; \`2/\`–\`5/\` = concrete concepts/trade-offs from the notes; \`6/\` = concise takeaway + 2-3 hashtags.
+- Plain text only (no markdown headers or bold markers). No preamble.`;
+    };
 
     await this.publishService.streamPublish(user.userId, topicIds, artifactIds, promptFactory, res, model);
   }
@@ -127,23 +143,26 @@ Begin the Twitter thread now:`;
     @CurrentUser() user: any,
     @Res() res: Response,
   ) {
-    this.logger.log(`Generating Newsletter for user ${user.userId}`);
+    this.logger.log(`Generating Newsletter for user ${user.userId} (style=${style || 'conversational'})`);
     this.setupSseHeaders(res);
 
-    const promptFactory = (context: string) => `You are an expert newsletter writer. Create an engaging newsletter issue based on the following knowledge.
+    const promptFactory = (context: string, prefs: string) => {
+      const { tone, prefBlock } = formatStyleAndPrefs(style, prefs);
+      return `You are an expert technical newsletter curator. Write an engaging, substantive newsletter issue synthesizing the knowledge below.
+${prefBlock}
+${GROUNDING_RULE}
 
 KNOWLEDGE BASE:
-${context || 'General knowledge on the selected topics.'}
+${context || 'No specific saved documents matched.'}
 
 INSTRUCTIONS:
-- Write a catchy subject line starting with "Subject: ".
-- Include a friendly welcome paragraph.
-- Break down the main points into 3-4 clearly separated sections with bold headings.
-- Keep the tone conversational but informative.
-- Add a brief conclusion and sign-off.
-- Target length: 400-600 words.
-
-Begin the Newsletter now:`;
+- Tone: ${tone}.
+- Start directly with \`Subject: \` followed by a specific, curiosity-driven subject line.
+- Write a brief 2-3 sentence welcome framing why these notes matter together.
+- Organize into 3-4 distinct sections with \`## \` headings and practical bullet takeaways drawn from the sources.
+- End with a crisp closing thought and short sign-off.
+- Target length: 450-650 words. No meta-commentary.`;
+    };
 
     await this.publishService.streamPublish(user.userId, topicIds, artifactIds, promptFactory, res, model);
   }
@@ -157,22 +176,24 @@ Begin the Newsletter now:`;
     @CurrentUser() user: any,
     @Res() res: Response,
   ) {
-    this.logger.log(`Generating Academic Paper for user ${user.userId}`);
+    this.logger.log(`Generating Academic Paper for user ${user.userId} (style=${style || 'academic'})`);
     this.setupSseHeaders(res);
 
-    const promptFactory = (context: string) => `You are an expert academic writer and researcher. Create a formal academic paper draft based on the following knowledge.
+    const promptFactory = (context: string, prefs: string) => {
+      const { tone, prefBlock } = formatStyleAndPrefs(style || 'academic', prefs);
+      return `You are a rigorous academic writer synthesizing primary source notes into a structured research paper draft.
+${prefBlock}
+${GROUNDING_RULE}
 
 KNOWLEDGE BASE:
-${context || 'General knowledge on the selected topics.'}
+${context || 'No specific saved documents matched.'}
 
 INSTRUCTIONS:
-- Use formal, objective, academic language.
-- Structure the paper with standard academic sections: Title, Abstract, Introduction, Main Body (divided by concepts), and Conclusion.
-- Synthesize the knowledge logically.
-- Target length: 800-1200 words.
-- Use markdown for headers.
-
-Begin the Academic Paper now:`;
+- Tone: ${tone}.
+- Structure with clean markdown headings: \`# Title\`, \`## Abstract\`, \`## 1. Introduction\`, \`## 2. Core Concepts & Analysis\` (with subsections as needed), \`## 3. Synthesis & Trade-Offs\`, \`## 4. Conclusion\`, and \`## References\` (listing exact source titles/URLs from the Knowledge Base).
+- Clearly flag any open questions or areas where the provided sources lack empirical data rather than inventing numbers.
+- Target length: 850-1200 words. Start directly with the \`# \` title.`;
+    };
 
     await this.publishService.streamPublish(user.userId, topicIds, artifactIds, promptFactory, res, model);
   }
